@@ -8,6 +8,7 @@ import io
 import wave
 import tempfile
 import logging
+import httpx
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +23,7 @@ class STTProvider(abc.ABC):
     @abc.abstractmethod
     def transcribe(self, audio_data):
         pass
+
 
 class WhisperCPPProvider(STTProvider):
     def __init__(self, binary_path, model_path):
@@ -44,12 +46,7 @@ class WhisperCPPProvider(STTProvider):
                     wf.writeframes(audio_data.tobytes())
 
             # -nt: no timestamp, just text
-            cmd = [
-                self.binary_path,
-                "-m", self.model_path,
-                "-f", temp_path,
-                "-nt"
-            ]
+            cmd = [self.binary_path, "-m", self.model_path, "-f", temp_path, "-nt"]
 
             # Run
             result = subprocess.run(cmd, capture_output=True, text=True, check=True)
@@ -58,11 +55,12 @@ class WhisperCPPProvider(STTProvider):
             logger.error(f"Whisper Error: {e}")
             return ""
         except FileNotFoundError:
-             logger.error("Whisper binary not found.")
-             return ""
+            logger.error("Whisper binary not found.")
+            return ""
         finally:
-             if os.path.exists(temp_path):
-                 os.remove(temp_path)
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+
 
 class AssemblyAIProvider(STTProvider):
     def __init__(self, api_key):
@@ -96,6 +94,7 @@ class AssemblyAIProvider(STTProvider):
             logger.error(f"AssemblyAI Error: {e}")
             return ""
 
+
 class OpenAIAPIProvider(STTProvider):
     def __init__(self, api_key):
         self.api_key = api_key
@@ -104,7 +103,7 @@ class OpenAIAPIProvider(STTProvider):
         # https://api.openai.com/v1/audio/transcriptions
 
         buffer = io.BytesIO()
-        buffer.name = "audio.wav" # needs name for requests to guess mime
+        buffer.name = "audio.wav"  # needs name for requests to guess mime
         with wave.open(buffer, "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
@@ -112,19 +111,64 @@ class OpenAIAPIProvider(STTProvider):
             wf.writeframes(audio_data.tobytes())
         buffer.seek(0)
 
-        headers = {
-            "Authorization": f"Bearer {self.api_key}"
-        }
+        headers = {"Authorization": f"Bearer {self.api_key}"}
 
         files = {
             "file": ("audio.wav", buffer, "audio/wav"),
-            "model": (None, "whisper-1")
+            "model": (None, "whisper-1"),
         }
 
         try:
-            response = requests.post("https://api.openai.com/v1/audio/transcriptions", headers=headers, files=files, timeout=30)
+            response = requests.post(
+                "https://api.openai.com/v1/audio/transcriptions",
+                headers=headers,
+                files=files,
+                timeout=30,
+            )
             response.raise_for_status()
             return response.json()["text"]
         except Exception as e:
             logger.error(f"OpenAI STT Error: {e}")
+            return ""
+
+
+class DeepgramProvider(STTProvider):
+    def __init__(
+        self, api_key, model="nova-3", language="en", smart_format=True, punctuate=True
+    ):
+        self.api_key = api_key
+        self.model = model
+        self.language = language
+        self.smart_format = smart_format
+        self.punctuate = punctuate
+
+    def transcribe(self, audio_data):
+        # Convert numpy array to WAV bytes
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(audio_data.tobytes())
+        buffer.seek(0)
+
+        url = f"https://api.deepgram.com/v1/listen?model={self.model}&language={self.language}&smart_format={str(self.smart_format).lower()}&punctuate={str(self.punctuate).lower()}"
+        headers = {
+            "Authorization": f"Token {self.api_key}",
+            "Content-Type": "audio/wav",
+        }
+
+        try:
+            response = httpx.post(
+                url, headers=headers, content=buffer.read(), timeout=30
+            )
+            response.raise_for_status()
+            result = response.json()
+            return (
+                result.get("channel", {})
+                .get("alternatives", [{}])[0]
+                .get("transcript", "")
+            )
+        except Exception as e:
+            logger.error(f"Deepgram STT Error: {e}")
             return ""
